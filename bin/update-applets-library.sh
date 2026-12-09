@@ -1,6 +1,8 @@
 #!/bin/bash
 
-# Pulls vendor/tronbyt, detects applet directory/file changes against the
+# Pulls vendor/tronbyt to the latest upstream commit (or to the commit given
+# with --sha), pins that commit in .github/workflows/deploy.yml
+# (TRONBYT_APPS_SHA), detects applet directory/file changes against the
 # pre-pull tree, and writes the corresponding INSERT / UPDATE / DELETE
 # statements into a fresh controller migration. Does NOT run db:migrate.
 #
@@ -15,13 +17,58 @@
 #
 # Mirrors manifest parsing, hex-cast, and migration finalisation from
 # bin/render-applets.sh so both scripts produce compatible SQL.
+#
+# Usage:
+#   npm run update                   # latest upstream commit
+#   npm run update -- --sha <sha>    # specific commit (7-40 hex chars)
+#
+# Stage and commit vendor/tronbyt and .github/workflows/deploy.yml together.
 
 set -eu
+
+TARGET_SHA=""
+
+usage() {
+  echo "Usage: $0 [--sha <commit-sha>]" >&2
+}
+
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --sha)
+      if [ "$#" -lt 2 ]; then
+        echo "ERROR: --sha requires a value" >&2
+        usage
+        exit 1
+      fi
+      TARGET_SHA="$2"
+      shift 2
+      ;;
+    --sha=*)
+      TARGET_SHA="${1#--sha=}"
+      shift
+      ;;
+    -h|--help)
+      usage
+      exit 0
+      ;;
+    *)
+      echo "ERROR: unknown argument: $1" >&2
+      usage
+      exit 1
+      ;;
+  esac
+done
+
+if [ -n "$TARGET_SHA" ] && ! printf '%s' "$TARGET_SHA" | grep -qE '^[0-9a-fA-F]{7,40}$'; then
+  echo "ERROR: --sha must be a 7-40 character hex commit SHA: $TARGET_SHA" >&2
+  exit 1
+fi
 
 VENDOR_RELATIVE_PATH="vendor/tronbyt"
 VENDOR_APPS_PATH="$VENDOR_RELATIVE_PATH/apps"
 VENDOR_APPS_GIT_PREFIX="apps"
 CONTRIB_APPS_PATH="src/contrib"
+DEPLOY_WORKFLOW_RELATIVE_PATH=".github/workflows/deploy.yml"
 DATABASE_FILE=""
 
 CONTROLLER_DIR=""
@@ -268,6 +315,20 @@ finalizeMigrationFile() {
   echo "Run \`npm run db:migrate\` from controller/ when ready."
 }
 
+pinDeployWorkflowSha() {
+  local sha="$1"
+  local workflow="$SCRIPT_DIR/$DEPLOY_WORKFLOW_RELATIVE_PATH"
+
+  if ! grep -qE '^[[:space:]]*TRONBYT_APPS_SHA:[[:space:]]*[0-9a-f]{40}[[:space:]]*$' "$workflow"; then
+    echo "ERROR: no 'TRONBYT_APPS_SHA: <40-hex sha>' line in $workflow" >&2
+    exit 1
+  fi
+  # Portable in-place edit (BSD and GNU sed differ on -i).
+  sed -E "s/^([[:space:]]*TRONBYT_APPS_SHA:[[:space:]]*)[0-9a-f]{40}/\\1${sha}/" "$workflow" > "$workflow.tmp"
+  mv "$workflow.tmp" "$workflow"
+  echo "Pinned TRONBYT_APPS_SHA=$sha in $DEPLOY_WORKFLOW_RELATIVE_PATH"
+}
+
 ################################################################################
 
 if ! command -v git &> /dev/null; then
@@ -306,14 +367,31 @@ echo "Snapshot vendor state at HEAD"
 BEFORE_COMMIT=$(git -C "$VENDOR_DIR" rev-parse HEAD)
 BEFORE_APPLETS=$(listAppletDirs "$APPS_DIR")
 
-echo "git submodule update --remote $VENDOR_RELATIVE_PATH"
-# Use the parent repo's submodule machinery: it fetches origin and
-# checks out the configured remote tip, which works regardless of the
-# submodule's detached-HEAD state.
-PULL_OUTPUT=$(git -C "$SCRIPT_DIR" submodule update --remote -- "$VENDOR_RELATIVE_PATH" 2>&1)
-printf '%s\n' "$PULL_OUTPUT"
+if [ -n "$TARGET_SHA" ]; then
+  echo "git -C $VENDOR_RELATIVE_PATH checkout $TARGET_SHA"
+  # Fetch only when the commit is not already local (fetch by SHA needs a full one).
+  if ! git -C "$VENDOR_DIR" rev-parse --quiet --verify "${TARGET_SHA}^{commit}" > /dev/null; then
+    git -C "$VENDOR_DIR" fetch origin
+  fi
+  if ! git -C "$VENDOR_DIR" rev-parse --quiet --verify "${TARGET_SHA}^{commit}" > /dev/null; then
+    echo "ERROR: commit $TARGET_SHA not found in $VENDOR_RELATIVE_PATH remote" >&2
+    exit 1
+  fi
+  git -C "$VENDOR_DIR" checkout --quiet --detach "$TARGET_SHA"
+else
+  echo "git submodule update --remote $VENDOR_RELATIVE_PATH"
+  # Use the parent repo's submodule machinery: it fetches origin and
+  # checks out the configured remote tip, which works regardless of the
+  # submodule's detached-HEAD state.
+  PULL_OUTPUT=$(git -C "$SCRIPT_DIR" submodule update --remote -- "$VENDOR_RELATIVE_PATH" 2>&1)
+  printf '%s\n' "$PULL_OUTPUT"
+fi
 
 AFTER_COMMIT=$(git -C "$VENDOR_DIR" rev-parse HEAD)
+
+# Keep CI on the same commit as the submodule gitlink. Runs before the
+# up-to-date exit so a drifted workflow is corrected too.
+pinDeployWorkflowSha "$AFTER_COMMIT"
 
 if [ "$BEFORE_COMMIT" = "$AFTER_COMMIT" ]; then
   echo "Already up to date. Nothing to do."
