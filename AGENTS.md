@@ -26,6 +26,12 @@ npm test
 `npm test` currently has no real test suite. If applet logic becomes more than
 data/render assets, add focused tests instead of relying on manual rendering.
 
+`npm run update` moves `vendor/tronbyt` and writes a controller migration that
+brings the `applets` table in line with the manifests. `broken: true` sets
+`is_disabled`, which hides the applet from the library; a fixed applet is enabled
+again; an applet without a manifest is deleted, also from playlists. Commit
+`vendor/tronbyt`, `deploy.yml` and the migration together.
+
 ## Code Rules
 
 - Keep applet output compatible with a 64x32 LED matrix.

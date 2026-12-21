@@ -2,21 +2,20 @@
 
 # Pulls vendor/tronbyt to the latest upstream commit (or to the commit given
 # with --sha), pins that commit in .github/workflows/deploy.yml
-# (TRONBYT_APPS_SHA), detects applet directory/file changes against the
-# pre-pull tree, and writes the corresponding INSERT / UPDATE / DELETE
-# statements into a fresh controller migration. Does NOT run db:migrate.
+# (TRONBYT_APPS_SHA), and writes a fresh controller migration that brings the
+# applets table in line with the manifests. Does NOT run db:migrate.
 #
-# Status classification:
-#   added   = applet directory present after pull, absent before
-#   deleted = applet directory absent after pull, present before
-#   updated = applet directory in both, but at least one file under
-#             apps/<applet>/ changed between BEFORE_COMMIT and AFTER_COMMIT
+# The current table is rebuilt from the controller migrations, not taken from a
+# git diff, so changes missed by an earlier run are still picked up. Applets are
+# matched on packageName:
+#   deleted  = in the table, no manifest; also removed from playlists
+#   updated  = name, summary, desc, author or fileName differs
+#   disabled = manifest says `broken: true`, table says enabled
+#   enabled  = table says disabled, manifest no longer says broken
+#   added    = has a manifest, not in the table (disabled when broken)
 #
-# Output:
+# Output (only when something changed):
 #   controller/src/lib/db/migrations/<seq>_<YYYY-MM-DD>_applets_update.sql
-#
-# Mirrors manifest parsing, hex-cast, and migration finalisation from
-# bin/render-applets.sh so both scripts produce compatible SQL.
 #
 # Usage:
 #   npm run update                   # latest upstream commit
@@ -66,252 +65,164 @@ fi
 
 VENDOR_RELATIVE_PATH="vendor/tronbyt"
 VENDOR_APPS_PATH="$VENDOR_RELATIVE_PATH/apps"
-VENDOR_APPS_GIT_PREFIX="apps"
 CONTRIB_APPS_PATH="src/contrib"
 DEPLOY_WORKFLOW_RELATIVE_PATH=".github/workflows/deploy.yml"
-DATABASE_FILE=""
-
-CONTROLLER_DIR=""
-MIGRATIONS_DIR=""
-GENERATED_MIGRATION_FILE=""
-MIGRATION_TEMP_DIR=""
-MIGRATION_BACKUP_DIR=""
-
-ADDED_APPLETS=()
-UPDATED_APPLETS=()
-DELETED_APPLETS=()
-
-# Manifest detail vars populated by loadAppletDetails.
-APPLET_NAME=""
-APPLET_SUMMARY=""
-APPLET_DESC=""
-APPLET_AUTHOR=""
-APPLET_PACKAGE_NAME=""
-APPLET_FILE_NAME=""
-
-# Map deleted applet directory name → its pre-pull manifest packageName.
-DELETED_PACKAGE_NAMES_FILE=""
-
-hex_value() {
-  printf '%s' "$1" | xxd -p | tr -d '\n'
-}
-
-requireManifestField() {
-  if [ "$2" = "null" ]; then
-    echo "ERROR: missing field '$1' in $3" >&2
-    exit 1
-  fi
-}
-
-listAppletDirs() {
-  local apps_dir="$1"
-  if [ -d "$apps_dir" ]; then
-    find "$apps_dir" -mindepth 1 -maxdepth 1 -type d -exec basename {} \; | sort
-  fi
-}
-
-appletExistsInDb() {
-  local count
-  count=$(sqlite3 "$DATABASE_FILE" "select count(*) from applets where package_name = CAST(X'$(hex_value "$1")' AS TEXT);")
-  [ "$count" -gt 0 ]
-}
-
-# Parse the current on-disk manifest and populate APPLET_* vars. The arg is
-# the applet's source dir relative to SCRIPT_DIR (e.g. "vendor/tronbyt/apps/<x>"
-# or "src/contrib/<x>"). Fallbacks for packageName and fileName match render-applets.sh.
-loadAppletDetails() {
-  local applet_rel="$1"
-  local applet_dir="$SCRIPT_DIR/$applet_rel"
-  local applet_name
-  applet_name=$(basename "$applet_rel")
-  local manifest_file="$applet_dir/manifest.yaml"
-
-  if [[ ! -f "$manifest_file" ]]; then
-    echo "ERROR: Manifest file not found: $manifest_file" >&2
-    exit 1
-  fi
-
-  IFS=$'\t' read -r APPLET_NAME APPLET_SUMMARY APPLET_DESC APPLET_AUTHOR APPLET_PACKAGE_NAME APPLET_FILE_NAME < <(
-    yq -r '[.name, .summary, .desc, .author, .packageName, .fileName] | map(. // "null") | @tsv' "$manifest_file"
-  )
-
-  if [ "$APPLET_PACKAGE_NAME" = "null" ]; then
-    APPLET_PACKAGE_NAME="$applet_name"
-  fi
-
-  if [ "$APPLET_FILE_NAME" = "null" ]; then
-    if [ -f "$applet_dir/$applet_name.star" ]; then
-      APPLET_FILE_NAME="$applet_name.star"
-    else
-      local star_files star_count
-      star_files=$(find "$applet_dir" -maxdepth 1 -type f -name '*.star')
-      star_count=$(printf '%s\n' "$star_files" | grep -c .)
-      if [ "$star_count" -eq 1 ]; then
-        APPLET_FILE_NAME=$(basename "$star_files")
-      else
-        echo "ERROR: missing field 'fileName' in $manifest_file" >&2
-        exit 1
-      fi
-    fi
-  fi
-}
-
-# Look up the pre-pull packageName for an applet whose directory is now
-# gone. Reads the manifest from the BEFORE_COMMIT tree.
-lookupDeletedPackageName() {
-  local applet="$1"
-  local manifest_path="${VENDOR_APPS_GIT_PREFIX}/${applet}/manifest.yaml"
-  local raw
-
-  raw=$(git -C "$VENDOR_DIR" show "${BEFORE_COMMIT}:${manifest_path}" 2>/dev/null || true)
-  if [ -z "$raw" ]; then
-    # No manifest in the pre-pull tree either — fall back to directory name.
-    printf '%s' "$applet"
-    return
-  fi
-
-  local pkg
-  pkg=$(printf '%s' "$raw" | yq -r '.packageName // "null"')
-  if [ "$pkg" = "null" ] || [ -z "$pkg" ]; then
-    pkg="$applet"
-  fi
-  printf '%s' "$pkg"
-}
-
-prepareMigrationFile() {
-  local migrationName="$1"
-
-  CONTROLLER_DIR="$SCRIPT_DIR/../controller"
-  MIGRATIONS_DIR="$CONTROLLER_DIR/src/lib/db/migrations"
-
-  if [ ! -d "$CONTROLLER_DIR" ]; then
-    echo "ERROR: Controller directory not found: $CONTROLLER_DIR" >&2
-    exit 1
-  fi
-  if [ ! -d "$MIGRATIONS_DIR" ]; then
-    echo "ERROR: Migrations directory not found: $MIGRATIONS_DIR" >&2
-    exit 1
-  fi
-
-  MIGRATION_TEMP_DIR=$(mktemp -d)
-  MIGRATION_BACKUP_DIR="$MIGRATION_TEMP_DIR/migrations"
-  cp -R "$MIGRATIONS_DIR" "$MIGRATION_BACKUP_DIR"
-
-  echo "Generate migration $migrationName"
-  (cd "$CONTROLLER_DIR" && npm run db:generate -- --custom --name="$migrationName")
-
-  GENERATED_MIGRATION_FILE=$(find "$MIGRATIONS_DIR" -maxdepth 1 -type f -name "*_${migrationName}.sql" | sort | tail -n 1)
-  if [ -z "$GENERATED_MIGRATION_FILE" ]; then
-    echo "ERROR: Generated migration file not found for $migrationName" >&2
-    exit 1
-  fi
-}
-
-restoreMigrationBackup() {
-  if [ -n "$MIGRATION_BACKUP_DIR" ] && [ -d "$MIGRATION_BACKUP_DIR" ]; then
-    rm -rf "$MIGRATIONS_DIR"
-    cp -R "$MIGRATION_BACKUP_DIR" "$MIGRATIONS_DIR"
-  fi
-}
+TEMP_DIR=""
 
 cleanupTemp() {
-  if [ -n "$MIGRATION_TEMP_DIR" ] && [ -d "$MIGRATION_TEMP_DIR" ]; then
-    rm -rf "$MIGRATION_TEMP_DIR"
-  fi
-  if [ -n "$DELETED_PACKAGE_NAMES_FILE" ] && [ -f "$DELETED_PACKAGE_NAMES_FILE" ]; then
-    rm -f "$DELETED_PACKAGE_NAMES_FILE"
+  if [ -n "$TEMP_DIR" ] && [ -d "$TEMP_DIR" ]; then
+    rm -rf "$TEMP_DIR"
   fi
 }
 
-emitInsertSection() {
-  if [ "${#ADDED_APPLETS[@]}" -eq 0 ]; then return; fi
-
-  printf "\n-- ADDED APPLETS\nINSERT INTO applets (\`name\`, \`summary\`, \`desc\`, \`author\`, \`is_official_applet\`, \`file_name\`, \`package_name\`)\nVALUES\n" \
-    >> "$GENERATED_MIGRATION_FILE"
-
-  local first=true
-  local applet_rel manifest_file
-  for applet_rel in "${ADDED_APPLETS[@]}"; do
-    loadAppletDetails "$applet_rel"
-    manifest_file="$SCRIPT_DIR/$applet_rel/manifest.yaml"
-    requireManifestField 'name' "$APPLET_NAME" "$manifest_file"
-    requireManifestField 'summary' "$APPLET_SUMMARY" "$manifest_file"
-    requireManifestField 'desc' "$APPLET_DESC" "$manifest_file"
-    requireManifestField 'author' "$APPLET_AUTHOR" "$manifest_file"
-
-    if [ "$first" = true ]; then
-      first=false
-    else
-      printf ",\n" >> "$GENERATED_MIGRATION_FILE"
-    fi
-
-    printf "  (CAST(X'%s' AS TEXT), CAST(X'%s' AS TEXT), CAST(X'%s' AS TEXT), CAST(X'%s' AS TEXT), 0, CAST(X'%s' AS TEXT), CAST(X'%s' AS TEXT))" \
-      "$(hex_value "$APPLET_NAME")" \
-      "$(hex_value "$APPLET_SUMMARY")" \
-      "$(hex_value "$APPLET_DESC")" \
-      "$(hex_value "$APPLET_AUTHOR")" \
-      "$(hex_value "$APPLET_FILE_NAME")" \
-      "$(hex_value "$APPLET_PACKAGE_NAME")" \
-      >> "$GENERATED_MIGRATION_FILE"
-  done
-
-  printf ";\n" >> "$GENERATED_MIGRATION_FILE"
-}
-
-emitUpdateSection() {
-  if [ "${#UPDATED_APPLETS[@]}" -eq 0 ]; then return; fi
-
-  printf "\n-- UPDATED APPLETS\n" >> "$GENERATED_MIGRATION_FILE"
-
-  local applet_rel manifest_file
-  for applet_rel in "${UPDATED_APPLETS[@]}"; do
-    loadAppletDetails "$applet_rel"
-    manifest_file="$SCRIPT_DIR/$applet_rel/manifest.yaml"
-    requireManifestField 'name' "$APPLET_NAME" "$manifest_file"
-    requireManifestField 'summary' "$APPLET_SUMMARY" "$manifest_file"
-    requireManifestField 'desc' "$APPLET_DESC" "$manifest_file"
-    requireManifestField 'author' "$APPLET_AUTHOR" "$manifest_file"
-
-    printf "UPDATE applets SET \`name\` = CAST(X'%s' AS TEXT), \`summary\` = CAST(X'%s' AS TEXT), \`desc\` = CAST(X'%s' AS TEXT), \`author\` = CAST(X'%s' AS TEXT), \`file_name\` = CAST(X'%s' AS TEXT) WHERE \`package_name\` = CAST(X'%s' AS TEXT);\n" \
-      "$(hex_value "$APPLET_NAME")" \
-      "$(hex_value "$APPLET_SUMMARY")" \
-      "$(hex_value "$APPLET_DESC")" \
-      "$(hex_value "$APPLET_AUTHOR")" \
-      "$(hex_value "$APPLET_FILE_NAME")" \
-      "$(hex_value "$APPLET_PACKAGE_NAME")" \
-      >> "$GENERATED_MIGRATION_FILE"
+findInApplets() {
+  local root
+  for root in "$VENDOR_APPS_PATH" "$CONTRIB_APPS_PATH"; do
+    [ -d "$root" ] || continue
+    find "$root" -mindepth 2 -maxdepth 2 -type f "$@"
   done
 }
 
-emitDeleteSection() {
-  if [ "${#DELETED_APPLETS[@]}" -eq 0 ]; then return; fi
+# One JSON line per manifest, all in a single yq process.
+exportManifests() {
+  : > "$TEMP_DIR/manifests.jsonl"
+  findInApplets -name manifest.yaml > "$TEMP_DIR/manifests.txt"
+  [ -s "$TEMP_DIR/manifests.txt" ] || return 0
+  tr '\n' '\0' < "$TEMP_DIR/manifests.txt" | xargs -0 yq -o=json -I=0 '{
+      "dir": (filename | split("/") | .[-2]),
+      "name": .name, "summary": .summary, "desc": .desc, "author": .author,
+      "file": .fileName, "package": .packageName, "broken": (.broken == true)
+    }' > "$TEMP_DIR/manifests.jsonl"
+}
 
-  printf "\n-- DELETED APPLETS\n" >> "$GENERATED_MIGRATION_FILE"
+# "<applet dir>/<file>.star" per line.
+exportStarFiles() {
+  findInApplets -name '*.star' | sed 's#.*/\([^/]*/[^/]*\)$#\1#' > "$TEMP_DIR/stars.txt"
+}
 
-  local applet pkg
-  for applet in "${DELETED_APPLETS[@]}"; do
-    pkg=$(lookupDeletedPackageName "$applet")
-    printf "DELETE FROM applets WHERE \`package_name\` = CAST(X'%s' AS TEXT);\n" \
-      "$(hex_value "$pkg")" \
-      >> "$GENERATED_MIGRATION_FILE"
+# Replay every controller migration: this is the table each device ends up with.
+buildCurrentDatabase() {
+  local migration
+  for migration in "$MIGRATIONS_DIR"/*.sql; do
+    sqlite3 -bail "$TEMP_DIR/current.sqlite" < "$migration"
   done
 }
 
-finalizeMigrationFile() {
-  if [ -z "$GENERATED_MIGRATION_FILE" ]; then return; fi
+# packageName falls back to the directory name. fileName falls back to
+# <dir>.star or the only .star file when it is missing or names no real file.
+loadManifests() {
+  sqlite3 -bail "$TEMP_DIR/current.sqlite" <<SQL
+CREATE TABLE manifest_json (line TEXT);
+CREATE TABLE stars (dir TEXT, file TEXT);
+.mode ascii
+.separator "\\037" "\\n"
+.import '$TEMP_DIR/manifests.jsonl' manifest_json
+.separator "/" "\\n"
+.import '$TEMP_DIR/stars.txt' stars
+SQL
+  sqlite3 -bail "$TEMP_DIR/current.sqlite" <<'SQL'
+CREATE TABLE manifest AS
+SELECT dir,
+       line ->> 'name' AS name,
+       line ->> 'summary' AS summary,
+       line ->> 'desc' AS description,
+       line ->> 'author' AS author,
+       line ->> 'broken' AS broken,
+       coalesce(line ->> 'package', dir) AS package_name,
+       coalesce(
+         (SELECT file FROM stars s WHERE s.dir = m.dir AND s.file = line ->> 'file'),
+         (SELECT file FROM stars s WHERE s.dir = m.dir AND s.file = m.dir || '.star'),
+         (SELECT CASE WHEN count(*) = 1 THEN min(file) END FROM stars s WHERE s.dir = m.dir)
+       ) AS file_name
+FROM (SELECT line, line ->> 'dir' AS dir FROM manifest_json) m;
 
-  local total=$(( ${#ADDED_APPLETS[@]} + ${#UPDATED_APPLETS[@]} + ${#DELETED_APPLETS[@]} ))
+CREATE VIEW deleted AS
+  SELECT package_name FROM applets WHERE package_name NOT IN (SELECT package_name FROM manifest);
+CREATE VIEW updated AS
+  SELECT m.* FROM manifest m JOIN applets a USING (package_name)
+  WHERE m.name IS NOT a.name OR m.summary IS NOT a.summary OR m.description IS NOT a."desc"
+     OR m.author IS NOT a.author OR m.file_name IS NOT a.file_name;
+CREATE VIEW disabled AS
+  SELECT package_name FROM manifest m JOIN applets a USING (package_name) WHERE m.broken AND NOT a.is_disabled;
+CREATE VIEW enabled AS
+  SELECT package_name FROM manifest m JOIN applets a USING (package_name) WHERE a.is_disabled AND NOT m.broken;
+CREATE VIEW added AS
+  SELECT * FROM manifest WHERE package_name NOT IN (SELECT package_name FROM applets);
+SQL
+}
 
-  if [ "$total" -eq 0 ]; then
-    restoreMigrationBackup
-    echo "No applet changes; reverted generated migration."
-    return
+# Stop on a manifest the applets table cannot hold; an empty tree would delete the whole library.
+checkManifests() {
+  local problems
+  problems=$(sqlite3 "$TEMP_DIR/current.sqlite" "
+    SELECT 'no applet manifests found' WHERE NOT EXISTS (SELECT 1 FROM manifest)
+    UNION ALL
+    SELECT dir || ': manifest.yaml needs name, summary, desc and author, and one .star file must match' FROM manifest
+      WHERE name IS NULL OR summary IS NULL OR description IS NULL OR author IS NULL OR file_name IS NULL
+    UNION ALL
+    SELECT 'duplicate packageName: ' || package_name FROM manifest GROUP BY package_name HAVING count(*) > 1;")
+  if [ -n "$problems" ]; then
+    printf 'ERROR: %s\n' "$problems" >&2
+    exit 1
+  fi
+}
+
+# One statement per line. Values are hex-cast, so no text can break the SQL.
+writeStatements() {
+  sqlite3 -bail "$TEMP_DIR/current.sqlite" > "$TEMP_DIR/statements.sql" <<'SQL'
+CREATE TEMP VIEW lists AS
+  SELECT 'deleted' AS kind, group_concat(printf('CAST(X''%s'' AS TEXT)', hex(package_name)), ', ') AS list FROM deleted
+  UNION ALL SELECT 'disabled', group_concat(printf('CAST(X''%s'' AS TEXT)', hex(package_name)), ', ') FROM disabled
+  UNION ALL SELECT 'enabled', group_concat(printf('CAST(X''%s'' AS TEXT)', hex(package_name)), ', ') FROM enabled;
+
+-- Rows that reference the applet go first: foreign keys are enforced on the device.
+SELECT printf('DELETE FROM installed_applets WHERE `applet_id` IN (SELECT `id` FROM applets WHERE `package_name` IN (%s));', list)
+  FROM lists WHERE kind = 'deleted' AND list IS NOT NULL;
+SELECT printf('DELETE FROM applet_categories WHERE `applet` IN (%s);', list)
+  FROM lists WHERE kind = 'deleted' AND list IS NOT NULL;
+SELECT printf('DELETE FROM applets WHERE `package_name` IN (%s);', list)
+  FROM lists WHERE kind = 'deleted' AND list IS NOT NULL;
+SELECT printf('UPDATE applets SET `name` = CAST(X''%s'' AS TEXT), `summary` = CAST(X''%s'' AS TEXT), `desc` = CAST(X''%s'' AS TEXT), `author` = CAST(X''%s'' AS TEXT), `file_name` = CAST(X''%s'' AS TEXT) WHERE `package_name` = CAST(X''%s'' AS TEXT);',
+    hex(name), hex(summary), hex(description), hex(author), hex(file_name), hex(package_name))
+  FROM updated ORDER BY package_name;
+SELECT printf('UPDATE applets SET `is_disabled` = 1 WHERE `package_name` IN (%s);', list)
+  FROM lists WHERE kind = 'disabled' AND list IS NOT NULL;
+SELECT printf('UPDATE applets SET `is_disabled` = 0 WHERE `package_name` IN (%s);', list)
+  FROM lists WHERE kind = 'enabled' AND list IS NOT NULL;
+SELECT printf('INSERT INTO applets (`name`, `summary`, `desc`, `author`, `is_official_applet`, `is_disabled`, `file_name`, `package_name`) VALUES (CAST(X''%s'' AS TEXT), CAST(X''%s'' AS TEXT), CAST(X''%s'' AS TEXT), CAST(X''%s'' AS TEXT), 0, %d, CAST(X''%s'' AS TEXT), CAST(X''%s'' AS TEXT));',
+    hex(name), hex(summary), hex(description), hex(author), broken, hex(file_name), hex(package_name))
+  FROM added ORDER BY package_name;
+SQL
+}
+
+printChanges() {
+  local kind
+  echo "Detected:"
+  for kind in deleted updated disabled enabled added; do
+    sqlite3 "$TEMP_DIR/current.sqlite" "SELECT '  $kind: ' || count(*) FROM $kind;"
+  done
+  # Named in full: these change what a user can see or has installed.
+  for kind in deleted disabled enabled; do
+    sqlite3 "$TEMP_DIR/current.sqlite" "SELECT '$kind: ' || group_concat(package_name, ', ') FROM $kind HAVING count(*) > 0;"
+  done
+}
+
+writeMigration() {
+  local migration_name migration_file
+  migration_name="$(date +%F)_applets_update"
+
+  echo "Generate migration $migration_name"
+  (cd "$CONTROLLER_DIR" && npm run db:generate -- --custom --name="$migration_name")
+
+  migration_file=$(find "$MIGRATIONS_DIR" -maxdepth 1 -type f -name "*_${migration_name}.sql" | sort | tail -n 1)
+  if [ -z "$migration_file" ]; then
+    echo "ERROR: Generated migration file not found for $migration_name" >&2
+    exit 1
   fi
 
-  echo "Migration written: $GENERATED_MIGRATION_FILE"
-  echo "  added:   ${#ADDED_APPLETS[@]}"
-  echo "  updated: ${#UPDATED_APPLETS[@]}"
-  echo "  deleted: ${#DELETED_APPLETS[@]}"
+  # Drizzle runs one statement per chunk, and ends its header comment without a newline.
+  awk 'NR == 1 { print "" } NR > 1 { print "--> statement-breakpoint" } { print }' "$TEMP_DIR/statements.sql" >> "$migration_file"
+  echo "Migration written: $migration_file"
   echo "Run \`npm run db:migrate\` from controller/ when ready."
 }
 
@@ -339,10 +250,6 @@ if ! command -v yq &> /dev/null; then
   echo "Error: install 'yq' as this is a required dependency."
   exit 1
 fi
-if ! command -v xxd &> /dev/null; then
-  echo "Error: install 'xxd' as this is a required dependency."
-  exit 1
-fi
 if ! command -v sqlite3 &> /dev/null; then
   echo "Error: install 'sqlite3' as this is a required dependency."
   exit 1
@@ -350,9 +257,8 @@ fi
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 VENDOR_DIR="$SCRIPT_DIR/$VENDOR_RELATIVE_PATH"
-APPS_DIR="$SCRIPT_DIR/$VENDOR_APPS_PATH"
-CONTRIB_DIR="$SCRIPT_DIR/$CONTRIB_APPS_PATH"
-DATABASE_FILE="$SCRIPT_DIR/../db.sqlite"
+CONTROLLER_DIR="$SCRIPT_DIR/../controller"
+MIGRATIONS_DIR="$CONTROLLER_DIR/src/lib/db/migrations"
 
 trap cleanupTemp EXIT
 
@@ -363,9 +269,10 @@ if [ ! -e "$VENDOR_DIR/.git" ]; then
   exit 1
 fi
 
-echo "Snapshot vendor state at HEAD"
-BEFORE_COMMIT=$(git -C "$VENDOR_DIR" rev-parse HEAD)
-BEFORE_APPLETS=$(listAppletDirs "$APPS_DIR")
+if [ ! -d "$MIGRATIONS_DIR" ]; then
+  echo "ERROR: Migrations directory not found: $MIGRATIONS_DIR" >&2
+  exit 1
+fi
 
 if [ -n "$TARGET_SHA" ]; then
   echo "git -C $VENDOR_RELATIVE_PATH checkout $TARGET_SHA"
@@ -389,70 +296,24 @@ fi
 
 AFTER_COMMIT=$(git -C "$VENDOR_DIR" rev-parse HEAD)
 
-# Keep CI on the same commit as the submodule gitlink. Runs before the
-# up-to-date exit so a drifted workflow is corrected too.
+# Keep CI on the same commit as the submodule gitlink.
 pinDeployWorkflowSha "$AFTER_COMMIT"
 
-if [ "$BEFORE_COMMIT" = "$AFTER_COMMIT" ]; then
-  echo "Already up to date. Nothing to do."
-  exit 0
-fi
-AFTER_APPLETS=$(listAppletDirs "$APPS_DIR")
+TEMP_DIR=$(mktemp -d)
+cd "$SCRIPT_DIR"
+exportManifests
+exportStarFiles
+buildCurrentDatabase
+loadManifests
+checkManifests
+writeStatements
+printChanges
 
-# Classify applets — Bash 3.2 compatible (no mapfile).
-while IFS= read -r line; do
-  [ -n "$line" ] && ADDED_APPLETS+=("$VENDOR_APPS_PATH/$line")
-done < <(comm -13 <(printf '%s\n' "$BEFORE_APPLETS") <(printf '%s\n' "$AFTER_APPLETS"))
-
-while IFS= read -r line; do
-  [ -n "$line" ] && DELETED_APPLETS+=("$line")
-done < <(comm -23 <(printf '%s\n' "$BEFORE_APPLETS") <(printf '%s\n' "$AFTER_APPLETS"))
-
-COMMON_APPLETS=$(comm -12 <(printf '%s\n' "$BEFORE_APPLETS") <(printf '%s\n' "$AFTER_APPLETS"))
-
-if [ "$BEFORE_COMMIT" != "$AFTER_COMMIT" ]; then
-  CHANGED_FILES=$(git -C "$VENDOR_DIR" diff --name-only "$BEFORE_COMMIT" "$AFTER_COMMIT")
-else
-  CHANGED_FILES=""
-fi
-
-while IFS= read -r applet; do
-  [ -z "$applet" ] && continue
-  if printf '%s\n' "$CHANGED_FILES" | grep -qE "^${VENDOR_APPS_GIT_PREFIX}/${applet}(/|$)"; then
-    UPDATED_APPLETS+=("$VENDOR_APPS_PATH/$applet")
-  fi
-done <<< "$COMMON_APPLETS"
-
-# Contrib applets live in this repo, not the submodule, so there's no clean
-# before/after diff. Pick up dirs with a manifest that aren't in the DB yet.
-# ponytail: ADD-only for contrib; UPDATE/DELETE need manual migrations or a snapshot mechanism.
-if [ -d "$CONTRIB_DIR" ]; then
-  while IFS= read -r contrib_path; do
-    [ -f "$contrib_path/manifest.yaml" ] || continue
-    contrib_rel="${contrib_path#$SCRIPT_DIR/}"
-    loadAppletDetails "$contrib_rel"
-    if ! appletExistsInDb "$APPLET_PACKAGE_NAME"; then
-      ADDED_APPLETS+=("$contrib_rel")
-    fi
-  done < <(find "$CONTRIB_DIR" -mindepth 1 -maxdepth 1 -type d)
-fi
-
-echo "Detected:"
-echo "  added:   ${#ADDED_APPLETS[@]}"
-echo "  updated: ${#UPDATED_APPLETS[@]}"
-echo "  deleted: ${#DELETED_APPLETS[@]}"
-
-if [ "${#ADDED_APPLETS[@]}" -eq 0 ] && [ "${#UPDATED_APPLETS[@]}" -eq 0 ] && [ "${#DELETED_APPLETS[@]}" -eq 0 ]; then
-  echo "No applet directory or file changes after pull."
+if [ ! -s "$TEMP_DIR/statements.sql" ]; then
+  echo "Applets table is already up to date. Nothing to do."
   exit 0
 fi
 
-MIGRATION_NAME="$(date +%F)_applets_update"
-prepareMigrationFile "$MIGRATION_NAME"
-
-emitInsertSection
-emitUpdateSection
-emitDeleteSection
-finalizeMigrationFile
+writeMigration
 
 echo "Done."
